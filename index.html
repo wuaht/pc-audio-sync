@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PC Audio Sync</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+  :root { --bg:#111318; --card:#1b1e26; --fg:#e8e9ee; --mut:#8b90a0; --acc:#7c5cff; --ok:#3ecf8e; --err:#ff5c7a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); display:flex; justify-content:center; padding:24px; }
+  main { width:100%; max-width:520px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p.sub { color:var(--mut); margin:0 0 20px; font-size:14px; }
+  .card { background:var(--card); border-radius:14px; padding:18px; margin-bottom:14px; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:10px; padding:10px 16px; font-size:15px; cursor:pointer; }
+  button.sec { background:#2a2f3b; }
+  button:disabled { opacity:.4; cursor:default; }
+  input[type=text] { background:#0d0f14; color:var(--fg); border:1px solid #2a2f3b; border-radius:10px; padding:10px; font-size:18px; letter-spacing:3px; text-transform:uppercase; width:140px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .code { font-size:34px; font-weight:700; letter-spacing:6px; color:var(--acc); }
+  .status { font-size:14px; color:var(--mut); margin-top:10px; }
+  .status.ok { color:var(--ok); } .status.err { color:var(--err); }
+  label { font-size:14px; color:var(--mut); display:block; margin:14px 0 6px; }
+  input[type=range] { width:100%; accent-color:var(--acc); }
+  .val { color:var(--fg); font-variant-numeric:tabular-nums; }
+  .small button { padding:6px 10px; font-size:13px; }
+  .hidden { display:none; }
+  .hint { font-size:13px; color:var(--mut); line-height:1.5; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🔊 PC Audio Sync <span id="ver" style="font-size:13px; font-weight:400; color:var(--mut)"></span></h1>
+  <p class="sub">Ein PC teilt seinen Sound, alle anderen spielen mit. Jeder stellt seine Verzögerung selbst ein.</p>
+
+  <div id="pick" class="card">
+    <div class="row">
+      <button id="btnHost">Raum erstellen (Sender)</button>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <input id="joinCode" type="text" maxlength="5" placeholder="CODE">
+      <button id="btnJoin" class="sec">Beitreten (Empfänger)</button>
+    </div>
+  </div>
+
+  <div id="hostPanel" class="card hidden">
+    <div class="hint">Raumcode:</div>
+    <div class="code" id="code">…</div>
+    <div class="row" style="margin-top:12px">
+      <button id="btnShare" disabled>Audio teilen</button>
+      <span class="hint" id="count">0 Empfänger</span>
+    </div>
+    <p class="hint">Am besten den <b>YouTube-Tab</b> auswählen und „Tab-Audio teilen“ anhaken, dann wird der Tab lokal stumm und nur hier verzögert abgespielt. (Nur Chrome/Edge.)</p>
+  </div>
+
+  <div id="settings" class="card hidden">
+    <label>Verzögerung: <span class="val" id="delayVal">0</span> ms</label>
+    <input id="delay" type="range" min="0" max="2000" step="1" value="0">
+    <div class="row small" style="margin-top:8px">
+      <button class="sec" data-d="-10">−10</button>
+      <button class="sec" data-d="-1">−1</button>
+      <button class="sec" data-d="1">+1</button>
+      <button class="sec" data-d="10">+10</button>
+    </div>
+    <label>Lautstärke: <span class="val" id="volVal">100</span> %</label>
+    <input id="vol" type="range" min="0" max="300" step="1" value="100">
+    <label class="row" style="gap:8px; color:var(--fg)">
+      <input id="comp" type="checkbox"> Kompressor (lauter ohne Übersteuern)
+    </label>
+    <div class="status" id="status"></div>
+  </div>
+</main>
+
+<script>
+const VERSION = 'v1.1 (2026-12-07)';
+const PREFIX = 'pcaudiosync-v1-';
+const $ = id => document.getElementById(id);
+$('ver').textContent = VERSION;
+document.title = 'PC Audio Sync ' + VERSION.split(' ')[0];
+let role = null, peer, ctx, delayNode, compNode, gainNode, srcNode, keepAliveEl;
+let hostStream = null, captureStream = null, sendSrc = null, sendDest = null;
+const clients = new Map(); // peerId -> { conn, call }
+
+// Opus auf Stereo + hohe Bitrate (Standard ist mono & niedrig)
+function sdpTransform(sdp) {
+  return sdp.replace(/useinbandfec=1(?!;stereo)/g, 'useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=320000');
+}
+
+function status(msg, cls = '') { const s = $('status'); s.textContent = msg; s.className = 'status ' + cls; }
+
+// ---------- Einstellungen ----------
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem('pcaudiosync-' + role) || '{}');
+    if (s.delay != null) $('delay').value = s.delay;
+    if (s.vol != null) $('vol').value = s.vol;
+    if (s.comp != null) $('comp').checked = s.comp;
+  } catch {}
+}
+function saveSettings() {
+  try { localStorage.setItem('pcaudiosync-' + role, JSON.stringify({ delay: +$('delay').value, vol: +$('vol').value, comp: $('comp').checked })); } catch {}
+}
+function applySettings() {
+  $('delayVal').textContent = $('delay').value;
+  $('volVal').textContent = $('vol').value;
+  saveSettings();
+  if (!ctx) return;
+  const t = ctx.currentTime;
+  delayNode.delayTime.setTargetAtTime(+$('delay').value / 1000, t, 0.02);
+  gainNode.gain.setTargetAtTime(+$('vol').value / 100, t, 0.02);
+  delayNode.disconnect(); compNode.disconnect();
+  if ($('comp').checked) { delayNode.connect(compNode); compNode.connect(gainNode); }
+  else delayNode.connect(gainNode);
+}
+['delay', 'vol', 'comp'].forEach(id => $(id).addEventListener('input', applySettings));
+document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => {
+  const el = $('delay'); el.value = Math.max(0, Math.min(2000, +el.value + +b.dataset.d)); applySettings();
+});
+
+// ---------- Audio-Kette: Quelle -> Delay -> (Kompressor) -> Gain -> Lautsprecher ----------
+function ensureCtx() {
+  if (!ctx) {
+    ctx = new AudioContext({ latencyHint: 'interactive' });
+    delayNode = ctx.createDelay(5);
+    compNode = ctx.createDynamicsCompressor();
+    compNode.threshold.value = -24; compNode.knee.value = 12; compNode.ratio.value = 6;
+    compNode.attack.value = 0.003; compNode.release.value = 0.25;
+    gainNode = ctx.createGain();
+    gainNode.connect(ctx.destination);
+    applySettings();
+  }
+  ctx.resume();
+}
+function attachStream(stream) {
+  ensureCtx();
+  if (srcNode) srcNode.disconnect();
+  // Chrome-Eigenheit: WebRTC-Streams liefern nur Ton an WebAudio, wenn sie auch an einem <audio> hängen
+  if (!keepAliveEl) { keepAliveEl = new Audio(); keepAliveEl.muted = true; }
+  keepAliveEl.srcObject = stream;
+  keepAliveEl.play().catch(() => {});
+  srcNode = ctx.createMediaStreamSource(stream);
+  srcNode.connect(delayNode);
+}
+function detachStream() {
+  if (srcNode) { srcNode.disconnect(); srcNode = null; }
+  if (keepAliveEl) keepAliveEl.srcObject = null;
+}
+
+function showSettings() { $('pick').classList.add('hidden'); $('settings').classList.remove('hidden'); loadSettings(); applySettings(); }
+
+// ---------- Sender ----------
+function updateCount() { $('count').textContent = clients.size + (clients.size === 1 ? ' Empfänger' : ' Empfänger'); }
+function callClient(id) {
+  const c = clients.get(id);
+  if (!c || !hostStream) return;
+  if (c.call) c.call.close();
+  c.call = peer.call(id, hostStream, { sdpTransform });
+}
+
+$('btnHost').onclick = () => {
+  role = 'host';
+  ensureCtx();
+  showSettings();
+  if (+$('delay').value === 0) { $('delay').value = 150; applySettings(); }
+  $('hostPanel').classList.remove('hidden');
+  const code = Array.from(crypto.getRandomValues(new Uint8Array(5)), b => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]).join('');
+  peer = new Peer(PREFIX + code);
+  peer.on('open', () => { $('code').textContent = code; $('btnShare').disabled = false; status('Raum offen. Jetzt „Audio teilen“ drücken.', 'ok'); });
+  peer.on('connection', conn => {
+    conn.on('open', () => { clients.set(conn.peer, { conn, call: null }); updateCount(); callClient(conn.peer); });
+    conn.on('close', () => { const c = clients.get(conn.peer); if (c && c.call) c.call.close(); clients.delete(conn.peer); updateCount(); });
+  });
+  peer.on('error', e => status('Fehler: ' + e.type, 'err'));
+};
+
+function stopShare() {
+  if (captureStream) captureStream.getTracks().forEach(t => t.stop());
+  if (sendSrc) sendSrc.disconnect();
+  sendSrc = sendDest = null;
+  detachStream();
+  captureStream = hostStream = null;
+  for (const c of clients.values()) if (c.call) { c.call.close(); c.call = null; }
+  $('btnShare').textContent = 'Audio teilen';
+  status('Teilen beendet.');
+}
+
+$('btnShare').onclick = async () => {
+  if (hostStream) return stopShare();
+  ensureCtx();
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: true },
+      systemAudio: 'include',
+      selfBrowserSurface: 'exclude'
+    });
+    const track = s.getAudioTracks()[0];
+    if (!track) { s.getTracks().forEach(t => t.stop()); status('Kein Ton dabei. Beim Teilen „Tab-Audio teilen“ anhaken.', 'err'); return; }
+    captureStream = s;
+    track.onended = stopShare;
+    // Nicht die rohe Capture-Spur senden: Wenn im Tab nichts läuft, liefert Chrome keine
+    // Audio-Frames mehr und der Empfänger hängt in einer Schleife. Über WebAudio geleitet
+    // entsteht ein Stream, der durchgehend Frames liefert (bei Stille eben Nullen).
+    sendSrc = ctx.createMediaStreamSource(new MediaStream([track]));
+    sendDest = ctx.createMediaStreamDestination();
+    sendDest.channelCount = 2;
+    sendSrc.connect(sendDest);
+    hostStream = sendDest.stream;
+    attachStream(new MediaStream([track]));
+    for (const id of clients.keys()) callClient(id);
+    $('btnShare').textContent = 'Teilen stoppen';
+    status('Teile Audio. Verzögerung so einstellen, dass alle PCs gleich klingen.', 'ok');
+  } catch (e) {
+    status('Teilen abgebrochen oder nicht unterstützt (Chrome/Edge nötig).', 'err');
+  }
+};
+
+// ---------- Empfänger ----------
+$('btnJoin').onclick = () => {
+  const code = $('joinCode').value.trim().toUpperCase();
+  if (code.length !== 5) { alert('5-stelligen Code eingeben'); return; }
+  role = 'client';
+  ensureCtx();
+  showSettings();
+  status('Verbinde…');
+  peer = new Peer();
+  peer.on('open', () => {
+    const conn = peer.connect(PREFIX + code, { reliable: true });
+    conn.on('open', () => status('Verbunden. Warte auf Audio vom Sender…', 'ok'));
+    conn.on('close', () => status('Verbindung zum Sender getrennt.', 'err'));
+  });
+  peer.on('call', call => {
+    call.answer(undefined, { sdpTransform });
+    call.on('close', () => { detachStream(); status('Sender hat das Teilen beendet.'); });
+    call.on('stream', st => {
+      attachStream(st);
+      // Falls die Spur trotzdem mal stockt: abklemmen statt Endlosschleife, danach neu anhängen
+      st.getAudioTracks().forEach(t => {
+        t.onmute = () => { if (srcNode) srcNode.disconnect(); status('Kein Signal vom Sender…'); };
+        t.onunmute = () => { attachStream(st); status('Empfange Audio 🎶', 'ok'); };
+        t.onended = () => detachStream();
+      });
+      try { call.peerConnection.getReceivers().forEach(r => { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 80; }); } catch {}
+      status('Empfange Audio 🎶', 'ok');
+    });
+  });
+  peer.on('error', e => status(e.type === 'peer-unavailable' ? 'Raum nicht gefunden. Code prüfen.' : 'Fehler: ' + e.type, 'err'));
+};
+$('joinCode').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnJoin').click(); });
+</script>
+</body>
