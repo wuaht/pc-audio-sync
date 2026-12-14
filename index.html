@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PC Audio Sync</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+  :root { --bg:#111318; --card:#1b1e26; --fg:#e8e9ee; --mut:#8b90a0; --acc:#7c5cff; --ok:#3ecf8e; --err:#ff5c7a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); display:flex; justify-content:center; padding:24px; }
+  main { width:100%; max-width:520px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p.sub { color:var(--mut); margin:0 0 20px; font-size:14px; }
+  .card { background:var(--card); border-radius:14px; padding:18px; margin-bottom:14px; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:10px; padding:10px 16px; font-size:15px; cursor:pointer; }
+  button.sec { background:#2a2f3b; }
+  button:disabled { opacity:.4; cursor:default; }
+  input[type=text] { background:#0d0f14; color:var(--fg); border:1px solid #2a2f3b; border-radius:10px; padding:10px; font-size:18px; letter-spacing:3px; text-transform:uppercase; width:140px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .code { font-size:34px; font-weight:700; letter-spacing:6px; color:var(--acc); }
+  .status { font-size:14px; color:var(--mut); margin-top:10px; }
+  .status.ok { color:var(--ok); } .status.err { color:var(--err); }
+  label { font-size:14px; color:var(--mut); display:block; margin:14px 0 6px; }
+  input[type=range] { width:100%; accent-color:var(--acc); }
+  .val { color:var(--fg); font-variant-numeric:tabular-nums; }
+  .small button { padding:6px 10px; font-size:13px; }
+  .hidden { display:none; }
+  .hint { font-size:13px; color:var(--mut); line-height:1.5; }
+  .eqViz { position:relative; height:160px; border-radius:12px; margin:12px 0 14px; overflow:hidden;
+           background:radial-gradient(120% 90% at 50% 100%, #221a44 0%, #12141c 60%, #0d0f14 100%); box-shadow:inset 0 0 0 1px #262a36; }
+  .eqViz canvas { position:absolute; inset:0; width:100%; height:100%; }
+  .eqBands { display:grid; grid-template-columns:repeat(10, minmax(0,1fr)); gap:2px; text-align:center; }
+  .band .db { font-size:11px; height:15px; color:var(--fg); font-variant-numeric:tabular-nums; }
+  .band .hz { font-size:11px; color:var(--mut); margin-top:4px; }
+  .band input { writing-mode:vertical-lr; direction:rtl; height:120px; width:22px; margin:0 auto; display:block; accent-color:var(--acc); cursor:pointer; }
+  .preset.active { background:var(--acc); }
+</style>
+</head>
+<body>
+<main>
+  <h1>🔊 PC Audio Sync <span id="ver" style="font-size:13px; font-weight:400; color:var(--mut)"></span></h1>
+  <p class="sub">Ein PC teilt seinen Sound, alle anderen spielen mit. Jeder stellt seine Verzögerung selbst ein.</p>
+
+  <div id="pick" class="card">
+    <div class="row">
+      <button id="btnHost">Raum erstellen (Sender)</button>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <input id="joinCode" type="text" maxlength="5" placeholder="CODE">
+      <button id="btnJoin" class="sec">Beitreten (Empfänger)</button>
+    </div>
+  </div>
+
+  <div id="hostPanel" class="card hidden">
+    <div class="hint">Raumcode:</div>
+    <div class="code" id="code">…</div>
+    <div class="row" style="margin-top:12px">
+      <button id="btnShare" disabled>Audio teilen</button>
+      <span class="hint" id="count">0 Empfänger</span>
+    </div>
+    <p class="hint">Am besten den <b>YouTube-Tab</b> auswählen und „Tab-Audio teilen“ anhaken, dann wird der Tab lokal stumm und nur hier verzögert abgespielt. (Nur Chrome/Edge.)</p>
+  </div>
+
+  <div id="eqCard" class="card hidden">
+    <div class="row" style="justify-content:space-between">
+      <b>Equalizer</b>
+      <label class="row" style="gap:6px; margin:0; color:var(--fg)"><input id="eqOn" type="checkbox" checked> an</label>
+    </div>
+    <div class="eqViz"><canvas id="eqCanvas"></canvas></div>
+    <div class="eqBands" id="eqBands"></div>
+    <div class="row small" id="eqPresets" style="margin-top:12px"></div>
+    <p class="hint" id="eqHint" style="margin-bottom:0"></p>
+  </div>
+
+  <div id="settings" class="card hidden">
+    <label>Verzögerung: <span class="val" id="delayVal">0</span> ms</label>
+    <input id="delay" type="range" min="0" max="2000" step="1" value="0">
+    <div class="row small" style="margin-top:8px">
+      <button class="sec" data-d="-10">−10</button>
+      <button class="sec" data-d="-1">−1</button>
+      <button class="sec" data-d="1">+1</button>
+      <button class="sec" data-d="10">+10</button>
+    </div>
+    <label>Lautstärke: <span class="val" id="volVal">100</span> %</label>
+    <input id="vol" type="range" min="0" max="300" step="1" value="100">
+    <label class="row" style="gap:8px; color:var(--fg)">
+      <input id="comp" type="checkbox"> Kompressor (lauter ohne Übersteuern)
+    </label>
+    <div class="status" id="status"></div>
+  </div>
+</main>
+
+<script>
+const VERSION = 'v1.3 (2026-12-14)';
+const PREFIX = 'pcaudiosync-v1-';
+const $ = id => document.getElementById(id);
+$('ver').textContent = VERSION;
+document.title = 'PC Audio Sync ' + VERSION.split(' ')[0];
+let role = null, peer, ctx, delayNode, compNode, gainNode, srcNode, keepAliveEl;
+let hostStream = null, captureStream = null, sendSrc = null, sendDest = null;
+const clients = new Map(); // peerId -> { conn, call }
+
+// Opus auf Stereo + hohe Bitrate (Standard ist mono & niedrig)
+function sdpTransform(sdp) {
+  return sdp.replace(/useinbandfec=1(?!;stereo)/g, 'useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=320000');
+}
+
+function status(msg, cls = '') { const s = $('status'); s.textContent = msg; s.className = 'status ' + cls; }
+
+// ---------- Einstellungen ----------
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem('pcaudiosync-' + role) || '{}');
+    if (s.delay != null) $('delay').value = s.delay;
+    if (s.vol != null) $('vol').value = s.vol;
+    if (s.comp != null) $('comp').checked = s.comp;
+  } catch {}
+}
+function saveSettings() {
+  try { localStorage.setItem('pcaudiosync-' + role, JSON.stringify({ delay: +$('delay').value, vol: +$('vol').value, comp: $('comp').checked })); } catch {}
+}
+function applySettings() {
+  $('delayVal').textContent = $('delay').value;
+  $('volVal').textContent = $('vol').value;
+  saveSettings();
+  if (!ctx) return;
+  const t = ctx.currentTime;
+  delayNode.delayTime.setTargetAtTime(+$('delay').value / 1000, t, 0.02);
+  gainNode.gain.setTargetAtTime(+$('vol').value / 100, t, 0.02);
+  delayNode.disconnect(); compNode.disconnect();
+  if ($('comp').checked) { delayNode.connect(compNode); compNode.connect(gainNode); }
+  else delayNode.connect(gainNode);
+}
+['delay', 'vol', 'comp'].forEach(id => $(id).addEventListener('input', applySettings));
+document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => {
+  const el = $('delay'); el.value = Math.max(0, Math.min(2000, +el.value + +b.dataset.d)); applySettings();
+});
+
+// ---------- Audio-Kette: Quelle -> Delay -> (Kompressor) -> Gain -> Lautsprecher ----------
+function ensureCtx() {
+  if (!ctx) {
+    ctx = new AudioContext({ latencyHint: 'interactive' });
+    delayNode = ctx.createDelay(5);
+    compNode = ctx.createDynamicsCompressor();
+    compNode.threshold.value = -24; compNode.knee.value = 12; compNode.ratio.value = 6;
+    compNode.attack.value = 0.003; compNode.release.value = 0.25;
+    gainNode = ctx.createGain();
+    gainNode.connect(ctx.destination);
+    applySettings();
+  }
+  ctx.resume();
+}
+function attachStream(stream) {
+  ensureCtx();
+  if (srcNode) srcNode.disconnect();
+  // Chrome-Eigenheit: WebRTC-Streams liefern nur Ton an WebAudio, wenn sie auch an einem <audio> hängen
+  if (!keepAliveEl) { keepAliveEl = new Audio(); keepAliveEl.muted = true; }
+  keepAliveEl.srcObject = stream;
+  keepAliveEl.play().catch(() => {});
+  srcNode = ctx.createMediaStreamSource(stream);
+  srcNode.connect(eqIn || delayNode);
+}
+function detachStream() {
+  if (srcNode) { srcNode.disconnect(); srcNode = null; }
+  if (keepAliveEl) keepAliveEl.srcObject = null;
+}
+
+function showSettings() { $('pick').classList.add('hidden'); $('settings').classList.remove('hidden'); loadSettings(); applySettings(); }
+
+// ---------- Equalizer (Sender: vor dem Senden, Empfänger: nur lokal) ----------
+const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+const EQ_PRESETS = {
+  'Flat':       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  'Bass Boost': [7, 6, 4, 2, 0, 0, 0, 0, 0, 0],
+  'Loudness':   [6, 4, 1, 0, -1, 0, 1, 3, 5, 6],
+  'Vocal':      [-3, -2, -1, 1, 3, 4, 3, 1, 0, -1],
+  'Rock':       [5, 4, 2, -1, -2, -1, 1, 3, 4, 5],
+  'Elektro':    [6, 5, 1, 0, -2, 1, 0, 2, 4, 5]
+};
+let eqIn, eqOut, eqFilters = [], analyser, eqGains = EQ_PRESETS.Flat.slice(), eqPreset = 'Flat';
+
+function initEq() {
+  try { const s = JSON.parse(localStorage.getItem('pcaudiosync-eq-' + role) || '{}');
+        if (Array.isArray(s.gains) && s.gains.length === 10) eqGains = s.gains;
+        if (s.preset !== undefined) eqPreset = s.preset;
+        if (s.on !== undefined) $('eqOn').checked = s.on; } catch {}
+  eqIn = ctx.createGain(); eqOut = ctx.createGain();
+  eqFilters = EQ_FREQS.map((f, i) => {
+    const b = ctx.createBiquadFilter();
+    b.type = i === 0 ? 'lowshelf' : i === EQ_FREQS.length - 1 ? 'highshelf' : 'peaking';
+    b.frequency.value = f; b.Q.value = 1.4;
+    return b;
+  });
+  analyser = ctx.createAnalyser(); analyser.fftSize = 8192; analyser.smoothingTimeConstant = 0.82;
+  eqOut.connect(analyser);
+  eqOut.connect(delayNode);   // Host hört sich selbst mit EQ + Verzögerung
+  routeEq();
+
+  $('eqBands').innerHTML = EQ_FREQS.map((f, i) =>
+    `<div class="band"><div class="db" id="db${i}"></div>
+      <input type="range" min="-12" max="12" step="0.5" id="eq${i}" aria-label="${f} Hz">
+      <div class="hz">${f >= 1000 ? f / 1000 + 'k' : f}</div></div>`).join('');
+  EQ_FREQS.forEach((_, i) => {
+    const el = $('eq' + i);
+    el.addEventListener('input', () => { eqGains[i] = +el.value; eqPreset = null; applyEq(); });
+    el.addEventListener('dblclick', () => { eqGains[i] = 0; eqPreset = null; applyEq(); });
+  });
+  $('eqPresets').innerHTML = Object.keys(EQ_PRESETS).map(n => `<button class="sec preset" data-p="${n}">${n}</button>`).join('');
+  $('eqPresets').querySelectorAll('button').forEach(b => b.onclick = () => {
+    eqGains = EQ_PRESETS[b.dataset.p].slice(); eqPreset = b.dataset.p; applyEq();
+  });
+  $('eqOn').addEventListener('change', () => { routeEq(); saveEq(); });
+  $('eqHint').textContent = (role === 'host' ? 'Gilt für alle PCs.' : 'Gilt nur für diesen PC, zusätzlich zum EQ vom Sender.') + ' Doppelklick auf einen Regler setzt ihn auf 0.';
+  $('eqCard').classList.remove('hidden');
+  applyEq();
+  requestAnimationFrame(drawEq);
+}
+function routeEq() {
+  eqIn.disconnect(); eqFilters.forEach(f => f.disconnect());
+  if ($('eqOn').checked) { let n = eqIn; for (const f of eqFilters) { n.connect(f); n = f; } n.connect(eqOut); }
+  else eqIn.connect(eqOut);
+}
+function saveEq() {
+  try { localStorage.setItem('pcaudiosync-eq-' + role, JSON.stringify({ gains: eqGains, preset: eqPreset, on: $('eqOn').checked })); } catch {}
+}
+function applyEq() {
+  eqFilters.forEach((f, i) => f.gain.setTargetAtTime(eqGains[i], ctx.currentTime, 0.03));
+  EQ_FREQS.forEach((_, i) => {
+    $('eq' + i).value = eqGains[i];
+    $('db' + i).textContent = (eqGains[i] > 0 ? '+' : '') + eqGains[i];
+  });
+  $('eqPresets').querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.p === eqPreset));
+  saveEq();
+}
+
+// Spektrum + Frequenzgang-Kurve
+const F_MIN = 20, F_MAX = 20000, CURVE_N = 240;
+const curveF = new Float32Array(CURVE_N).map((_, i) => F_MIN * Math.pow(F_MAX / F_MIN, i / (CURVE_N - 1)));
+const curveMag = new Float32Array(CURVE_N), curvePh = new Float32Array(CURVE_N), curveTot = new Float32Array(CURVE_N);
+let specData = null, specSmooth = new Float32Array(72);
+
+function drawEq() {
+  const c = $('eqCanvas'), dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  if (!W) { requestAnimationFrame(drawEq); return; }
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const xOf = f => Math.log(f / F_MIN) / Math.log(F_MAX / F_MIN) * W;
+  const mid = H / 2, yOf = db => mid - db / 15 * (H / 2 - 8);
+
+  // Raster
+  g.strokeStyle = 'rgba(255,255,255,0.05)'; g.lineWidth = 1;
+  for (const f of EQ_FREQS) { const x = Math.round(xOf(f)) + 0.5; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+  for (const db of [-12, -6, 6, 12]) { const y = Math.round(yOf(db)) + 0.5; g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+  g.strokeStyle = 'rgba(255,255,255,0.12)';
+  g.beginPath(); g.moveTo(0, Math.round(mid) + 0.5); g.lineTo(W, Math.round(mid) + 0.5); g.stroke();
+
+  // Spektrum-Balken
+  const N = specSmooth.length;
+  if (analyser) {
+    if (!specData) specData = new Uint8Array(analyser.frequencyBinCount);
+    analyser.getByteFrequencyData(specData);
+    const binHz = ctx.sampleRate / analyser.fftSize;
+    const grad = g.createLinearGradient(0, H, 0, 0);
+    grad.addColorStop(0, 'rgba(124,92,255,0.10)');
+    grad.addColorStop(0.6, 'rgba(124,92,255,0.45)');
+    grad.addColorStop(1, 'rgba(62,207,142,0.75)');
+    g.fillStyle = grad;
+    for (let i = 0; i < N; i++) {
+      const f0 = F_MIN * Math.pow(F_MAX / F_MIN, i / N), f1 = F_MIN * Math.pow(F_MAX / F_MIN, (i + 1) / N);
+      const a = Math.floor(f0 / binHz), b = Math.max(a + 1, Math.ceil(f1 / binHz));
+      let m = 0; for (let k = a; k < b && k < specData.length; k++) if (specData[k] > m) m = specData[k];
+      specSmooth[i] = Math.max(m / 255, specSmooth[i] * 0.9);   // schnell hoch, langsam runter
+      const h = specSmooth[i] * H * 0.95, x0 = xOf(f0), x1 = xOf(f1), w = Math.max(1, x1 - x0 - 2);
+      if (h > 0.5) { g.beginPath(); g.roundRect ? g.roundRect(x0 + 1, H - h, w, h, [3, 3, 0, 0]) : g.rect(x0 + 1, H - h, w, h); g.fill(); }
+    }
+  }
+
+  // Frequenzgang der EQ-Filter
+  curveTot.fill(1);
+  if ($('eqOn').checked) for (const f of eqFilters) { f.getFrequencyResponse(curveF, curveMag, curvePh); for (let i = 0; i < CURVE_N; i++) curveTot[i] *= curveMag[i]; }
+  g.beginPath();
+  for (let i = 0; i < CURVE_N; i++) {
+    const db = 20 * Math.log10(curveTot[i] || 1e-6), x = xOf(curveF[i]), y = yOf(Math.max(-15, Math.min(15, db)));
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  }
+  const line = g.createLinearGradient(0, 0, W, 0);
+  line.addColorStop(0, '#9b7cff'); line.addColorStop(1, '#3ecf8e');
+  g.save();
+  g.lineTo(W, mid); g.lineTo(0, mid); g.closePath();
+  const fill = g.createLinearGradient(0, 0, 0, H);
+  fill.addColorStop(0, 'rgba(155,124,255,0.22)'); fill.addColorStop(0.5, 'rgba(155,124,255,0.02)'); fill.addColorStop(1, 'rgba(62,207,142,0.18)');
+  g.fillStyle = fill; g.fill();
+  g.restore();
+  g.beginPath();
+  for (let i = 0; i < CURVE_N; i++) {
+    const db = 20 * Math.log10(curveTot[i] || 1e-6), x = xOf(curveF[i]), y = yOf(Math.max(-15, Math.min(15, db)));
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  }
+  g.strokeStyle = line; g.lineWidth = 2.5; g.lineJoin = 'round';
+  g.shadowColor = 'rgba(155,124,255,0.8)'; g.shadowBlur = 12;
+  g.stroke(); g.shadowBlur = 0;
+
+  // Punkte auf den Bändern
+  EQ_FREQS.forEach((f, i) => {
+    const k = Math.round(Math.log(f / F_MIN) / Math.log(F_MAX / F_MIN) * (CURVE_N - 1));
+    const x = xOf(f), y = yOf(Math.max(-15, Math.min(15, 20 * Math.log10(curveTot[k] || 1e-6))));
+    g.beginPath(); g.arc(x, y, 3.5, 0, Math.PI * 2); g.fillStyle = '#fff'; g.fill();
+  });
+
+  requestAnimationFrame(drawEq);
+}
+
+// ---------- Sender ----------
+function updateCount() { $('count').textContent = clients.size + (clients.size === 1 ? ' Empfänger' : ' Empfänger'); }
+function callClient(id) {
+  const c = clients.get(id);
+  if (!c || !hostStream) return;
+  if (c.call) c.call.close();
+  c.call = peer.call(id, hostStream, { sdpTransform });
+}
+
+$('btnHost').onclick = () => {
+  role = 'host';
+  ensureCtx();
+  showSettings();
+  initEq();
+  if (+$('delay').value === 0) { $('delay').value = 150; applySettings(); }
+  $('hostPanel').classList.remove('hidden');
+  const code = Array.from(crypto.getRandomValues(new Uint8Array(5)), b => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]).join('');
+  peer = new Peer(PREFIX + code);
+  peer.on('open', () => { $('code').textContent = code; $('btnShare').disabled = false; status('Raum offen. Jetzt „Audio teilen“ drücken.', 'ok'); });
+  peer.on('connection', conn => {
+    conn.on('open', () => { clients.set(conn.peer, { conn, call: null }); updateCount(); callClient(conn.peer); });
+    conn.on('close', () => { const c = clients.get(conn.peer); if (c && c.call) c.call.close(); clients.delete(conn.peer); updateCount(); });
+  });
+  peer.on('error', e => status('Fehler: ' + e.type, 'err'));
+};
+
+function stopShare() {
+  if (captureStream) captureStream.getTracks().forEach(t => t.stop());
+  if (sendSrc) sendSrc.disconnect();
+  if (sendDest) eqOut.disconnect(sendDest);
+  sendSrc = sendDest = null;
+  detachStream();
+  captureStream = hostStream = null;
+  for (const c of clients.values()) if (c.call) { c.call.close(); c.call = null; }
+  $('btnShare').textContent = 'Audio teilen';
+  status('Teilen beendet.');
+}
+
+$('btnShare').onclick = async () => {
+  if (hostStream) return stopShare();
+  ensureCtx();
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: true },
+      systemAudio: 'include',
+      selfBrowserSurface: 'exclude'
+    });
+    const track = s.getAudioTracks()[0];
+    if (!track) { s.getTracks().forEach(t => t.stop()); status('Kein Ton dabei. Beim Teilen „Tab-Audio teilen“ anhaken.', 'err'); return; }
+    captureStream = s;
+    track.onended = stopShare;
+    // Nicht die rohe Capture-Spur senden: Wenn im Tab nichts läuft, liefert Chrome keine
+    // Audio-Frames mehr und der Empfänger hängt in einer Schleife. Über WebAudio geleitet
+    // entsteht ein Stream, der durchgehend Frames liefert (bei Stille eben Nullen).
+    sendSrc = ctx.createMediaStreamSource(new MediaStream([track]));
+    sendDest = ctx.createMediaStreamDestination();
+    sendDest.channelCount = 2;
+    sendSrc.connect(eqIn);          // Capture -> Equalizer
+    eqOut.connect(sendDest);        // Equalizer -> an alle Empfänger (lokal läuft eqOut -> Delay)
+    hostStream = sendDest.stream;
+    for (const id of clients.keys()) callClient(id);
+    $('btnShare').textContent = 'Teilen stoppen';
+    status('Teile Audio. Verzögerung so einstellen, dass alle PCs gleich klingen.', 'ok');
+  } catch (e) {
+    status('Teilen abgebrochen oder nicht unterstützt (Chrome/Edge nötig).', 'err');
+  }
+};
+
+// ---------- Empfänger ----------
+$('btnJoin').onclick = () => {
+  const code = $('joinCode').value.trim().toUpperCase();
+  if (code.length !== 5) { alert('5-stelligen Code eingeben'); return; }
+  role = 'client';
+  ensureCtx();
+  showSettings();
+  initEq();
+  status('Verbinde…');
+  peer = new Peer();
+  peer.on('open', () => {
+    const conn = peer.connect(PREFIX + code, { reliable: true });
+    conn.on('open', () => status('Verbunden. Warte auf Audio vom Sender…', 'ok'));
+    conn.on('close', () => status('Verbindung zum Sender getrennt.', 'err'));
+  });
+  peer.on('call', call => {
+    call.answer(undefined, { sdpTransform });
+    call.on('close', () => { detachStream(); status('Sender hat das Teilen beendet.'); });
+    call.on('stream', st => {
+      attachStream(st);
+      // Falls die Spur trotzdem mal stockt: abklemmen statt Endlosschleife, danach neu anhängen
+      st.getAudioTracks().forEach(t => {
+        t.onmute = () => { if (srcNode) srcNode.disconnect(); status('Kein Signal vom Sender…'); };
+        t.onunmute = () => { attachStream(st); status('Empfange Audio 🎶', 'ok'); };
+        t.onended = () => detachStream();
+      });
+      try { call.peerConnection.getReceivers().forEach(r => { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 80; }); } catch {}
+      status('Empfange Audio 🎶', 'ok');
+    });
+  });
+  peer.on('error', e => status(e.type === 'peer-unavailable' ? 'Raum nicht gefunden. Code prüfen.' : 'Fehler: ' + e.type, 'err'));
+};
+$('joinCode').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnJoin').click(); });
+</script>
+</body>
